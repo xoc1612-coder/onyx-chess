@@ -18,7 +18,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
 
       - name: Install tools
         run: |
@@ -451,7 +451,6 @@ jobs:
 
       - name: Inject dex
         run: |
-          # Считаем сколько dex уже есть в APK, чтобы не перезаписать classes.dex
           dex_count=$(unzip -l patched.apk | grep -c 'classes.*\.dex' || true)
           next=$((dex_count + 1))
           if [ $next -le 1 ]; then
