@@ -1,0 +1,483 @@
+name: build-cheat
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Версия Chess.com (пусто = последняя)'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          yes | sdkmanager "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+          pip install apkmirror-cli
+          wget -q https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar -O apktool.jar
+
+      - name: Download Chess.com APK
+        run: |
+          VERSION="${{ github.event.inputs.version }}"
+          if [ -z "$VERSION" ]; then
+            echo "Скачиваю последнюю версию..."
+            apkmirror download com.chess --arch arm64-v8a --type apk --output chess.apk
+          else
+            echo "Скачиваю версию $VERSION..."
+            apkmirror download com.chess --version "$VERSION" --arch arm64-v8a --type apk --output chess.apk
+          fi
+          ls -la chess.apk
+
+      - name: Decode APK
+        run: java -jar apktool.jar d -f chess.apk -o decoded
+
+      - name: Write cheat source
+        run: |
+          mkdir -p src/com/onyx/chess
+
+          cat > src/com/onyx/chess/InitProvider.java << 'EOF'
+          package com.onyx.chess;
+
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.database.Cursor;
+          import android.net.Uri;
+
+          public class InitProvider extends ContentProvider {
+              @Override public boolean onCreate() {
+                  try { CheatService.startFromApp(getContext()); } catch (Throwable t) {}
+                  return true;
+              }
+              @Override public Cursor query(Uri u, String[] p, String s, String[] sa, String so) { return null; }
+              @Override public String getType(Uri u) { return null; }
+              @Override public Uri insert(Uri u, ContentValues v) { return null; }
+              @Override public int delete(Uri u, String s, String[] sa) { return 0; }
+              @Override public int update(Uri u, ContentValues v, String s, String[] sa) { return 0; }
+          }
+          EOF
+
+          cat > src/com/onyx/chess/CheatService.java << 'JAVAEND'
+          package com.onyx.chess;
+
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.PixelFormat;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          import org.json.JSONObject;
+
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import java.util.Map;
+
+          public class CheatService extends Service {
+
+              private WindowManager wm;
+              private LinearLayout panel;
+              private TextView status;
+              private TextView evalText;
+              private final Handler H = new Handler(Looper.getMainLooper());
+              private boolean autoPlay = false;
+              private String lastFen = null;
+              private long lastMoveTime = 0;
+              private boolean thinking = false;
+
+              public static void startFromApp(Context ctx) {
+                  try {
+                      Intent i = new Intent(ctx, CheatService.class);
+                      ctx.startService(i);
+                  } catch (Throwable t) {}
+              }
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public void onCreate() {
+                  super.onCreate();
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  buildOverlay();
+                  H.postDelayed(loop, 1500);
+              }
+
+              private void buildOverlay() {
+                  panel = new LinearLayout(this);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.setBackgroundColor(0xCC000000);
+                  panel.setPadding(20, 20, 20, 20);
+
+                  status = new TextView(this);
+                  status.setTextColor(0xFF00FF00);
+                  status.setTextSize(14);
+                  status.setText("onyx: starting");
+
+                  evalText = new TextView(this);
+                  evalText.setTextColor(0xFFF1C40F);
+                  evalText.setTextSize(14);
+                  evalText.setText("eval: -");
+
+                  Button autoBtn = new Button(this);
+                  autoBtn.setText("AUTO: OFF");
+                  autoBtn.setOnClickListener(v -> {
+                      autoPlay = !autoPlay;
+                      autoBtn.setText("AUTO: " + (autoPlay ? "ON" : "OFF"));
+                  });
+
+                  Button scanBtn = new Button(this);
+                  scanBtn.setText("SCAN");
+                  scanBtn.setOnClickListener(v -> scan());
+
+                  panel.addView(status);
+                  panel.addView(evalText);
+                  panel.addView(autoBtn);
+                  panel.addView(scanBtn);
+
+                  WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT);
+                  lp.gravity = Gravity.BOTTOM | Gravity.END;
+                  lp.x = 20; lp.y = 100;
+                  wm.addView(panel, lp);
+              }
+
+              private final Runnable loop = new Runnable() {
+                  @Override public void run() {
+                      try { tick(); } catch (Throwable t) {}
+                      H.postDelayed(this, 1000);
+                  }
+              };
+
+              private void tick() {
+                  if (thinking) return;
+                  String fen = readFen();
+                  if (fen == null) {
+                      H.post(() -> status.setText("no fen - press SCAN"));
+                      return;
+                  }
+                  if (fen.equals(lastFen)) return;
+                  lastFen = fen;
+                  thinking = true;
+
+                  new Thread(() -> {
+                      try {
+                          String url = "https://stockfish.online/api/s/v2.php?fen=" +
+                              URLEncoder.encode(fen, "UTF-8") + "&depth=14";
+                          HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                          c.setConnectTimeout(10000);
+                          c.setReadTimeout(15000);
+                          BufferedReader r = new BufferedReader(
+                              new InputStreamReader(c.getInputStream()));
+                          StringBuilder sb = new StringBuilder();
+                          String l;
+                          while ((l = r.readLine()) != null) sb.append(l);
+                          r.close();
+
+                          JSONObject j = new JSONObject(sb.toString());
+                          String mv = j.optString("bestmove", "0000");
+                          String ev = j.optString("evaluation", "0");
+
+                          H.post(() -> {
+                              thinking = false;
+                              status.setText("best: " + mv);
+                              evalText.setText("eval: " + ev);
+                              if (autoPlay && !mv.startsWith("0000") &&
+                                  System.currentTimeMillis() - lastMoveTime > 700) {
+                                  final String m = mv;
+                                  long delay = 1200 + (long)(Math.random() * 2000);
+                                  H.postDelayed(() -> {
+                                      playMove(m);
+                                      lastMoveTime = System.currentTimeMillis();
+                                  }, delay);
+                              }
+                          });
+                      } catch (Throwable t) {
+                          H.post(() -> {
+                              thinking = false;
+                              status.setText("err: " + t.getMessage());
+                          });
+                      }
+                  }).start();
+              }
+
+              private String readFen() {
+                  try {
+                      Object activity = getCurrentActivity();
+                      if (activity == null) return null;
+                      View board = findBoardView(activity);
+                      if (board == null) return null;
+
+                      String[] methodNames = {"getFEN", "getFen", "getFenString", "getCurrentFen"};
+                      for (String name : methodNames) {
+                          try {
+                              Method m = board.getClass().getMethod(name);
+                              Object r = m.invoke(board);
+                              if (r instanceof String && ((String) r).length() > 20) {
+                                  return (String) r;
+                              }
+                          } catch (Throwable t) {}
+                      }
+
+                      Object game = getGameFromBoard(board);
+                      if (game != null) {
+                          for (String name : methodNames) {
+                              try {
+                                  Method m = game.getClass().getMethod(name);
+                                  Object r = m.invoke(game);
+                                  if (r instanceof String && ((String) r).length() > 20) {
+                                      return (String) r;
+                                  }
+                              } catch (Throwable t) {}
+                          }
+                      }
+                      return null;
+                  } catch (Throwable t) { return null; }
+              }
+
+              private Object getCurrentActivity() {
+                  try {
+                      Class<?> at = Class.forName("android.app.ActivityThread");
+                      Method currentAT = at.getMethod("currentActivityThread");
+                      Object thread = currentAT.invoke(null);
+                      Field activitiesField = at.getDeclaredField("mActivities");
+                      activitiesField.setAccessible(true);
+                      Object activities = activitiesField.get(thread);
+                      if (activities instanceof Map) {
+                          for (Object record : ((Map) activities).values()) {
+                              Field af = record.getClass().getDeclaredField("activity");
+                              af.setAccessible(true);
+                              Object activity = af.get(record);
+                              if (activity != null) return activity;
+                          }
+                      }
+                  } catch (Throwable t) {}
+                  return null;
+              }
+
+              private View findBoardView(Object activity) {
+                  try {
+                      Method getWindow = activity.getClass().getMethod("getWindow");
+                      Object window = getWindow.invoke(activity);
+                      Method getDecorView = window.getClass().getMethod("getDecorView");
+                      Object decor = getDecorView.invoke(window);
+                      if (decor instanceof View) return findBoardInTree((View) decor);
+                  } catch (Throwable t) {}
+                  return null;
+              }
+
+              private View findBoardInTree(View v) {
+                  if (v == null) return null;
+                  String clsName = v.getClass().getName().toLowerCase();
+                  if (clsName.contains("boardview") || clsName.contains("chessboard")) return v;
+                  if (v instanceof ViewGroup) {
+                      ViewGroup g = (ViewGroup) v;
+                      for (int i = 0; i < g.getChildCount(); i++) {
+                          View found = findBoardInTree(g.getChildAt(i));
+                          if (found != null) return found;
+                      }
+                  }
+                  return null;
+              }
+
+              private Object getGameFromBoard(View board) {
+                  try {
+                      Method m = board.getClass().getMethod("getGame");
+                      return m.invoke(board);
+                  } catch (Throwable t) {}
+                  try {
+                      Method gp = board.getClass().getMethod("getPosition");
+                      Object pos = gp.invoke(board);
+                      if (pos != null) {
+                          Method gg = pos.getClass().getMethod("getGame");
+                          return gg.invoke(pos);
+                      }
+                  } catch (Throwable t) {}
+                  for (Field f : board.getClass().getDeclaredFields()) {
+                      if (f.getType().getName().toLowerCase().contains("game")) {
+                          try {
+                              f.setAccessible(true);
+                              Object game = f.get(board);
+                              if (game != null) return game;
+                          } catch (Throwable t) {}
+                      }
+                  }
+                  return null;
+              }
+
+              private void playMove(String uci) {
+                  try {
+                      Object activity = getCurrentActivity();
+                      if (activity == null) return;
+                      View board = findBoardView(activity);
+                      if (board == null) return;
+                      Object game = getGameFromBoard(board);
+                      if (game == null) return;
+                      String from = uci.substring(0, 2);
+                      String to = uci.substring(2, 4);
+                      try {
+                          Method move = game.getClass().getMethod("move", String.class, String.class);
+                          move.invoke(game, from, to);
+                          H.post(() -> status.setText("moved: " + uci));
+                          return;
+                      } catch (Throwable t) {}
+                      try {
+                          Method move = game.getClass().getMethod("move", int.class, int.class);
+                          move.invoke(game, sq2idx(from), sq2idx(to));
+                          H.post(() -> status.setText("moved: " + uci));
+                          return;
+                      } catch (Throwable t) {}
+                      H.post(() -> status.setText("no move method"));
+                  } catch (Throwable t) {
+                      H.post(() -> status.setText("play err: " + t.getMessage()));
+                  }
+              }
+
+              private int sq2idx(String sq) {
+                  int file = sq.charAt(0) - 'a';
+                  int rank = sq.charAt(1) - '1';
+                  return rank * 8 + file;
+              }
+
+              private void scan() {
+                  try {
+                      Object activity = getCurrentActivity();
+                      if (activity == null) { status.setText("no activity"); return; }
+                      View board = findBoardView(activity);
+                      if (board == null) { status.setText("no board"); return; }
+
+                      StringBuilder sb = new StringBuilder();
+                      sb.append("board: ").append(board.getClass().getName()).append("\n");
+                      for (Method m : board.getClass().getMethods()) {
+                          if (m.getParameterCount() == 0 && m.getReturnType() == String.class) {
+                              try {
+                                  Object r = m.invoke(board);
+                                  if (r instanceof String && ((String) r).length() > 10) {
+                                      sb.append(m.getName()).append("=").append(r).append("\n");
+                                  }
+                              } catch (Throwable t) {}
+                          }
+                      }
+                      Object game = getGameFromBoard(board);
+                      if (game != null) {
+                          sb.append("game: ").append(game.getClass().getName()).append("\n");
+                          for (Method m : game.getClass().getMethods()) {
+                              if (m.getParameterCount() == 0 && m.getReturnType() == String.class) {
+                                  try {
+                                      Object r = m.invoke(game);
+                                      if (r instanceof String && ((String) r).length() > 10) {
+                                          sb.append(m.getName()).append("=").append(r).append("\n");
+                                      }
+                                  } catch (Throwable t) {}
+                              }
+                          }
+                      }
+                      status.setText(sb.toString());
+                  } catch (Throwable t) {
+                      status.setText("scan err: " + t.getMessage());
+                  }
+              }
+
+              @Override public void onDestroy() {
+                  H.removeCallbacks(loop);
+                  if (panel != null && wm != null) wm.removeView(panel);
+                  super.onDestroy();
+              }
+          }
+          JAVAEND
+
+      - name: Compile cheat
+        run: |
+          mkdir -p classes_out dex_out
+          javac -source 8 -target 8 -d classes_out/ \
+            -cp $ANDROID_HOME/platforms/android-34/android.jar \
+            src/com/onyx/chess/*.java
+          $ANDROID_HOME/build-tools/34.0.0/d8 \
+            --lib $ANDROID_HOME/platforms/android-34/android.jar \
+            --output dex_out/ \
+            classes_out/com/onyx/chess/*.class
+
+      - name: Patch manifest
+        run: |
+          python3 << 'PYEOF'
+          path = 'decoded/AndroidManifest.xml'
+          m = open(path).read()
+
+          if 'SYSTEM_ALERT_WINDOW' not in m:
+              m = m.replace('<application',
+                  '<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>\n<application', 1)
+
+          add = '''<provider
+              android:name="com.onyx.chess.InitProvider"
+              android:authorities="com.onyx.chess.init"
+              android:exported="false"
+              android:initOrder="9999"/>
+          <service android:name="com.onyx.chess.CheatService" android:exported="false"/>'''
+
+          if 'com.onyx.chess.InitProvider' not in m:
+              m = m.replace('</application>', add + '\n</application>', 1)
+
+          open(path, 'w').write(m)
+          print('manifest patched')
+          PYEOF
+
+      - name: Rebuild APK
+        run: java -jar apktool.jar b decoded -o patched.apk
+
+      - name: Inject dex
+        run: |
+          # Считаем сколько dex уже есть в APK, чтобы не перезаписать classes.dex
+          dex_count=$(unzip -l patched.apk | grep -c 'classes.*\.dex' || true)
+          next=$((dex_count + 1))
+          if [ $next -le 1 ]; then
+              dex_name="classes.dex"
+          else
+              dex_name="classes${next}.dex"
+          fi
+          echo "Добавляю $dex_name"
+          cp dex_out/classes.dex "$dex_name"
+          zip -j patched.apk "$dex_name"
+
+      - name: Align and sign
+        run: |
+          $ANDROID_HOME/build-tools/34.0.0/zipalign -f 4 patched.apk aligned.apk
+
+          rm -f ks.jks
+          keytool -genkeypair -keystore ks.jks -alias key \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass onyx123 -keypass onyx123 \
+            -dname "CN=onyx"
+
+          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
+            --ks ks.jks --ks-pass pass:onyx123 --key-pass pass:onyx123 \
+            --out cheat.apk aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: onyx-cheat-apk
+          path: cheat.apk
