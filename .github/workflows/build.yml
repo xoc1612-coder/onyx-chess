@@ -27,20 +27,32 @@ jobs:
           pip install apkmirror-cli
           wget -q https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar -O apktool.jar
 
-      - name: Download Chess.com APK
+      - name: Download Chess.com BUNDLE
         run: |
           VERSION="${{ github.event.inputs.version }}"
           if [ -z "$VERSION" ]; then
-            echo "Скачиваю последнюю версию..."
-            apkmirror download com.chess --arch arm64-v8a --type apk --output chess.apk
+            echo "Скачиваю последнюю версию (bundle)..."
+            apkmirror download com.chess --arch arm64-v8a --type bundle --output chess.apkm
           else
-            echo "Скачиваю версию $VERSION..."
-            apkmirror download com.chess --version "$VERSION" --arch arm64-v8a --type apk --output chess.apk
+            echo "Скачиваю версию $VERSION (bundle)..."
+            apkmirror download com.chess --version "$VERSION" --arch arm64-v8a --type bundle --output chess.apkm
           fi
-          ls -la chess.apk
+          ls -la chess.apkm
 
-      - name: Decode APK
-        run: java -jar apktool.jar d -f chess.apk -o decoded
+      - name: Unpack BUNDLE
+        run: |
+          mkdir -p bundle
+          unzip -o chess.apkm -d bundle
+          ls -la bundle
+          # Ищем base.apk
+          BASE=$(find bundle -maxdepth 2 -name "base.apk" | head -1)
+          if [ -z "$BASE" ]; then
+            echo "base.apk не найден"; exit 1
+          fi
+          echo "BASE_APK=$BASE" >> $GITHUB_ENV
+
+      - name: Decode base.apk
+        run: java -jar apktool.jar d -f "$BASE_APK" -o decoded
 
       - name: Write cheat source
         run: |
@@ -446,12 +458,12 @@ jobs:
           print('manifest patched')
           PYEOF
 
-      - name: Rebuild APK
-        run: java -jar apktool.jar b decoded -o patched.apk
+      - name: Rebuild base.apk
+        run: java -jar apktool.jar b decoded -o patched-base.apk
 
       - name: Inject dex
         run: |
-          dex_count=$(unzip -l patched.apk | grep -c 'classes.*\.dex' || true)
+          dex_count=$(unzip -l patched-base.apk | grep -c 'classes.*\.dex' || true)
           next=$((dex_count + 1))
           if [ $next -le 1 ]; then
               dex_name="classes.dex"
@@ -460,23 +472,38 @@ jobs:
           fi
           echo "Добавляю $dex_name"
           cp dex_out/classes.dex "$dex_name"
-          zip -j patched.apk "$dex_name"
+          zip -j patched-base.apk "$dex_name"
 
-      - name: Align and sign
+      - name: Sign all APKs
         run: |
-          $ANDROID_HOME/build-tools/34.0.0/zipalign -f 4 patched.apk aligned.apk
-
           rm -f ks.jks
           keytool -genkeypair -keystore ks.jks -alias key \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -storepass onyx123 -keypass onyx123 \
             -dname "CN=onyx"
 
+          # Подписываем модифицированный base.apk
           $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
             --ks ks.jks --ks-pass pass:onyx123 --key-pass pass:onyx123 \
-            --out cheat.apk aligned.apk
+            --out bundle/base.apk patched-base.apk
+
+          # Переподписываем все остальные split-APK тем же ключом
+          for f in bundle/*.apk; do
+            if [ "$f" != "bundle/base.apk" ]; then
+              $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
+                --ks ks.jks --ks-pass pass:onyx123 --key-pass pass:onyx123 \
+                --out "$f" "$f"
+            fi
+          done
+
+      - name: Repack APKM
+        run: |
+          cd bundle
+          zip -r ../cheat.apkm *
+          cd ..
+          ls -la cheat.apkm
 
       - uses: actions/upload-artifact@v4
         with:
-          name: onyx-cheat-apk
-          path: cheat.apk
+          name: onyx-cheat-bundle
+          path: cheat.apkm
